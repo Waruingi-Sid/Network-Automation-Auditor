@@ -1,0 +1,9 @@
+# Ignore local environment and credentials
+.env
+venv/
+__pycache__/
+*.pyc
+
+# Ignore real production device backups & private inventories
+backups/*.cfg
+configs/inventory_prod.yaml
