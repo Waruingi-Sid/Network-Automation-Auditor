@@ -1,0 +1,15 @@
+devices:
+  - name: "CORE-SW-01"
+    device_type: "cisco_ios"
+    host: "192.168.1.10"
+    username: "admin"
+    password_env: "CORE_SW_PASS"
+    secret_env: "CORE_SW_SECRET"
+    command: "show running-config"
+
+  - name: "EDGE-FW-01"
+    device_type: "linux"
+    host: "192.168.1.1"
+    username: "admin"
+    password_env: "EDGE_FW_PASS"
+    command: "cat /etc/ssh/sshd_config"
