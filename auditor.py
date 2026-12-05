@@ -1,5 +1,7 @@
 import argparse
+import difflib
 import os
+import subprocess
 from datetime import datetime
 import yaml
 from netmiko import ConnectHandler
@@ -40,6 +42,53 @@ def fetch_live_config(device):
     return output
 
 
+def detect_drift(target_name, current_config, auto_commit=False):
+    os.makedirs("snapshots", exist_ok=True)
+    snapshot_path = os.path.join("snapshots", f"{target_name}_latest.cfg")
+
+    if not os.path.exists(snapshot_path):
+        with open(snapshot_path, "w", encoding="utf-8") as f:
+            f.write(current_config)
+        print(f"[*] Baseline snapshot initialized: {snapshot_path}")
+        if auto_commit:
+            git_commit_snapshot(snapshot_path, f"chore(drift): initialize baseline snapshot for {target_name}")
+        return False, ""
+
+    with open(snapshot_path, "r", encoding="utf-8") as f:
+        previous_config = f.read()
+
+    if previous_config == current_config:
+        print(f"[+] No configuration drift detected for {target_name}.")
+        return False, ""
+
+    diff_lines = list(difflib.unified_diff(
+        previous_config.splitlines(keepends=True),
+        current_config.splitlines(keepends=True),
+        fromfile=f"{target_name} (previous)",
+        tofile=f"{target_name} (current)"
+    ))
+    diff_text = "".join(diff_lines)
+    print(f"\n[!] CONFIGURATION DRIFT DETECTED ON {target_name}:")
+    print(diff_text)
+
+    with open(snapshot_path, "w", encoding="utf-8") as f:
+        f.write(current_config)
+
+    if auto_commit:
+        git_commit_snapshot(snapshot_path, f"alert(drift): config change detected on {target_name}")
+
+    return True, diff_text
+
+
+def git_commit_snapshot(filepath, commit_msg):
+    try:
+        subprocess.run(["git", "add", "-f", filepath], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "commit", "-m", commit_msg], check=True, stdout=subprocess.DEVNULL)
+        print(f"[+] Git auto-committed snapshot: '{commit_msg}'")
+    except subprocess.CalledProcessError as e:
+        print(f"[!] Git auto-commit skipped or failed: {e}")
+
+
 def audit_config(config_text, baseline):
     results = []
     for rule in baseline.get("rules", []):
@@ -63,19 +112,21 @@ def audit_config(config_text, baseline):
     return results
 
 
-def generate_report(target_name, policy_name, results, output_dir="reports"):
+def generate_report(target_name, policy_name, results, drift_detected=False, diff_text="", output_dir="reports"):
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     report_path = os.path.join(output_dir, f"audit_{target_name}_{timestamp}.md")
 
     passed_count = sum(1 for r in results if r["status"] == "PASS")
     total_count = len(results)
+    drift_status = "⚠️ DRIFT DETECTED" if drift_detected else "✅ No Drift"
 
     lines = [
         f"# Security Compliance Audit Report: `{target_name}`",
         f"**Policy:** {policy_name}  ",
         f"**Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
-        f"**Score:** {passed_count}/{total_count} Checks Passed\n",
+        f"**Score:** {passed_count}/{total_count} Checks Passed  ",
+        f"**Drift Status:** {drift_status}\n",
         "| Rule ID | Control Name | Severity | Status | Remediation |",
         "| :--- | :--- | :--- | :--- | :--- |"
     ]
@@ -85,6 +136,14 @@ def generate_report(target_name, policy_name, results, output_dir="reports"):
         lines.append(
             f"| {r['id']} | {r['name']} | {r['severity']} | {badge} | {r['remediation']} |"
         )
+
+    if drift_detected and diff_text:
+        lines.extend([
+            "\n## 🔍 Configuration Drift Diff",
+            "```diff",
+            diff_text.strip(),
+            "```"
+        ])
 
     report_content = "\n".join(lines) + "\n"
     with open(report_path, "w", encoding="utf-8") as f:
@@ -99,6 +158,8 @@ def main():
     group.add_argument("--file", help="Path to a single offline device configuration file")
     group.add_argument("--inventory", help="Path to YAML inventory file for live SSH audits")
     parser.add_argument("--baseline", default="configs/baseline.yaml", help="Path to YAML baseline")
+    parser.add_argument("--track-drift", action="store_true", help="Track config changes against baseline snapshots")
+    parser.add_argument("--auto-commit", action="store_true", help="Automatically commit snapshot changes to Git")
     args = parser.parse_args()
 
     baseline = load_yaml(args.baseline)
@@ -107,8 +168,13 @@ def main():
         with open(args.file, "r", encoding="utf-8") as f:
             config_text = f.read()
         target_name = os.path.splitext(os.path.basename(args.file))[0]
+        drift_detected, diff_text = (False, "")
+        if args.track_drift:
+            drift_detected, diff_text = detect_drift(target_name, config_text, args.auto_commit)
         results = audit_config(config_text, baseline)
-        report_path, report_content = generate_report(target_name, baseline["policy_name"], results)
+        report_path, report_content = generate_report(
+            target_name, baseline["policy_name"], results, drift_detected, diff_text
+        )
         print(report_content)
         print(f"[+] Report saved to: {report_path}")
 
@@ -117,8 +183,13 @@ def main():
         for device in inventory.get("devices", []):
             try:
                 config_text = fetch_live_config(device)
+                drift_detected, diff_text = (False, "")
+                if args.track_drift:
+                    drift_detected, diff_text = detect_drift(device["name"], config_text, args.auto_commit)
                 results = audit_config(config_text, baseline)
-                report_path, report_content = generate_report(device["name"], baseline["policy_name"], results)
+                report_path, report_content = generate_report(
+                    device["name"], baseline["policy_name"], results, drift_detected, diff_text
+                )
                 print(report_content)
                 print(f"[+] Report saved to: {report_path}\n")
             except NetmikoAuthenticationException:
